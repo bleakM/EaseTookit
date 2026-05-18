@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Java
+*.class
+target/
+out/
+
+# C/C++
+*.exe
+*.o
+*.obj
+build/
+
+# VS Code
+.vscode/
+
+# Environment / secrets
+.env
+*.log
+
+# OS
+.DS_Store
+Thumbs.db
