@@ -23,6 +23,7 @@ SNAPSHOT_FORMAT = "%Y%m%d_%H%M%S_%f"
 ROBOCOPY_ERROR_CODE = 8
 ROBOCOPY_THREADS = 8
 LOCK_STALE_SECONDS = 6 * 60 * 60
+PROCESS_REUSE_TOLERANCE_SECONDS = 5
 
 FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 FILE_ATTRIBUTE_HIDDEN = getattr(stat, "FILE_ATTRIBUTE_HIDDEN", 0x2)
@@ -45,6 +46,9 @@ KEEP_NEWEST_SNAPSHOTS = 6
 KEEP_HOURLY_HOURS = 24
 KEEP_DAILY_DAYS = 31
 KEEP_MONTHLY_MONTHS = 12
+KEEP_LOG_DAYS = 90
+TEMP_BUILD_PREFIX = ".b_"
+OFFICE_LOCK_PREFIX = "~$"
 
 
 @dataclass
@@ -94,6 +98,114 @@ class CloudMirrorStats:
     warnings: list[str] = field(default_factory=list)
 
 
+def parse_lock_pid(lock_text: str) -> int | None:
+    for line in lock_text.splitlines():
+        if not line.startswith("pid="):
+            continue
+        try:
+            return int(line.split("=", 1)[1].strip())
+        except ValueError:
+            return None
+    return None
+
+
+def parse_lock_created_at(lock_text: str) -> datetime | None:
+    for line in lock_text.splitlines():
+        if not line.startswith("created_at="):
+            continue
+        value = line.split("=", 1)[1].strip()
+        try:
+            return datetime.fromisoformat(value)
+        except ValueError:
+            return None
+    return None
+
+
+def filetime_to_unix_timestamp(low: int, high: int) -> float:
+    ticks = (high << 32) + low
+    return ticks / 10_000_000 - 11_644_473_600
+
+
+def process_start_timestamp(pid: int) -> float | None:
+    if os.name != "nt" or pid <= 0:
+        return None
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.GetProcessTimes.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    kernel32.GetProcessTimes.restype = ctypes.c_int
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_int
+    process_query_limited_information = 0x1000
+    handle = kernel32.OpenProcess(process_query_limited_information, False, pid)
+    if not handle:
+        return None
+
+    class FILETIME(ctypes.Structure):
+        _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+
+    creation = FILETIME()
+    exit_time = FILETIME()
+    kernel_time = FILETIME()
+    user_time = FILETIME()
+    try:
+        if not kernel32.GetProcessTimes(
+            handle,
+            ctypes.byref(creation),
+            ctypes.byref(exit_time),
+            ctypes.byref(kernel_time),
+            ctypes.byref(user_time),
+        ):
+            return None
+        return filetime_to_unix_timestamp(creation.dwLowDateTime, creation.dwHighDateTime)
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def process_is_running(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+
+    if os.name == "nt":
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        kernel32.WaitForSingleObject.restype = ctypes.c_uint32
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+        process_query_limited_information = 0x1000
+        synchronize = 0x00100000
+        wait_timeout = 0x00000102
+
+        handle = kernel32.OpenProcess(
+            process_query_limited_information | synchronize,
+            False,
+            pid,
+        )
+        if not handle:
+            return False
+        try:
+            return kernel32.WaitForSingleObject(handle, 0) == wait_timeout
+        finally:
+            kernel32.CloseHandle(handle)
+
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
 class TaskLock:
     def __init__(self, path: Path) -> None:
         self.path = path
@@ -110,6 +222,7 @@ class TaskLock:
                 data = (
                     f"pid={os.getpid()}\n"
                     f"created_at={datetime.now().isoformat(timespec='seconds')}\n"
+                    f"script={Path(__file__).resolve()}\n"
                 )
                 os.write(self.fd, data.encode("utf-8"))
                 return self
@@ -134,9 +247,32 @@ class TaskLock:
 
     def is_stale(self) -> bool:
         try:
-            age = datetime.now().timestamp() - stat_path(self.path).st_mtime
+            lock_text = read_text_path(self.path, encoding="utf-8", errors="replace")
+        except OSError:
+            lock_text = ""
+
+        lock_pid = parse_lock_pid(lock_text)
+        if lock_pid is not None and not process_is_running(lock_pid):
+            return True
+
+        try:
+            lock_stat = stat_path(self.path)
         except OSError:
             return False
+
+        if lock_pid is not None:
+            process_started_at = process_start_timestamp(lock_pid)
+            if (
+                process_started_at is not None
+                and process_started_at > lock_stat.st_mtime + PROCESS_REUSE_TOLERANCE_SECONDS
+            ):
+                return True
+
+        lock_created_at = parse_lock_created_at(lock_text)
+        if lock_created_at is not None:
+            age = (datetime.now() - lock_created_at).total_seconds()
+        else:
+            age = datetime.now().timestamp() - lock_stat.st_mtime
         return age > LOCK_STALE_SECONDS
 
 
@@ -486,6 +622,26 @@ def record_cloud_skip(
     )
 
 
+def is_office_lock_file(path: Path) -> bool:
+    return path.name.startswith(OFFICE_LOCK_PREFIX)
+
+
+def record_transient_file_skip(
+    bucket: list[str],
+    source: Path,
+    destination: Path,
+    exc: BaseException,
+) -> None:
+    record_problem(
+        bucket,
+        "跳过临时锁文件",
+        source,
+        destination,
+        exc=exc,
+        reason="文件名以 ~$ 开头，通常是 Office 正在打开文档时创建的临时锁文件。",
+    )
+
+
 def rel_to_posix(path: Path) -> str:
     return path.as_posix()
 
@@ -499,6 +655,62 @@ def same_file_metadata(source_stat: os.stat_result, previous_path: Path) -> bool
         source_stat.st_size == previous_stat.st_size
         and source_stat.st_mtime_ns == previous_stat.st_mtime_ns
     )
+
+
+def load_previous_file_index(task: TaskPaths, snapshot_id: str | None) -> dict[str, tuple[int, int]] | None:
+    if snapshot_id is None:
+        return None
+    manifest_path = task.manifests / f"{snapshot_id}.json"
+    if not path_exists(manifest_path):
+        return None
+
+    try:
+        with open(fs_path(manifest_path), "r", encoding="utf-8") as file:
+            manifest = json.load(file)
+    except Exception:
+        return None
+
+    records = manifest.get("files")
+    if not isinstance(records, list):
+        return None
+
+    index: dict[str, tuple[int, int]] = {}
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        try:
+            rel_path = str(record["path"])
+            size = int(record["size"])
+            mtime_ns = int(record["mtime_ns"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        index[rel_path] = (size, mtime_ns)
+    return index
+
+
+def metadata_matches_previous(
+    source_stat: os.stat_result,
+    rel_path: Path,
+    previous_path: Path | None,
+    previous_file_index: dict[str, tuple[int, int]] | None,
+) -> bool:
+    if previous_file_index is not None:
+        previous_metadata = previous_file_index.get(rel_to_posix(rel_path))
+        if previous_metadata is None:
+            return False
+        previous_size, previous_mtime_ns = previous_metadata
+        return source_stat.st_size == previous_size and source_stat.st_mtime_ns == previous_mtime_ns
+
+    if previous_path is None:
+        return False
+    return same_file_metadata(source_stat, previous_path)
+
+
+def mark_readonly(path: Path) -> None:
+    try:
+        os.chmod(fs_path(path), stat.S_IREAD)
+    except OSError:
+        pass
 
 
 def add_file_record(
@@ -560,6 +772,13 @@ def copy_file_for_snapshot(
         add_file_record(stats, rel_path, destination, storage, None)
     except Exception as exc:
         stats.skipped += 1
+        if isinstance(exc, PermissionError) and is_office_lock_file(source):
+            record_transient_file_skip(stats.warnings, source, destination, exc)
+            try:
+                unlink_path(destination, missing_ok=True)
+            except OSError:
+                pass
+            return
         record_problem(stats.errors, "复制文件到快照失败", source, destination, exc=exc)
         try:
             unlink_path(destination, missing_ok=True)
@@ -597,103 +816,103 @@ def build_snapshot_tree(
     inside_cloud_tree: bool = False,
 ) -> None:
     try:
-        with os.scandir(fs_path(source_dir)) as entries:
-            entry_list = list(entries)
+        entries_context = os.scandir(fs_path(source_dir))
     except Exception as exc:
         record_problem(stats.errors, "读取源文件夹内容失败", source_dir, snapshot_dir, exc=exc)
         return
 
-    for entry in entry_list:
-        source_item = source_dir / entry.name
-        destination_item = snapshot_dir / entry.name
-        rel_path = rel_dir / entry.name
-        previous_item = previous_snapshot / rel_path if previous_snapshot is not None else None
+    with entries_context as entries:
+        for entry in entries:
+            source_item = source_dir / entry.name
+            destination_item = snapshot_dir / entry.name
+            rel_path = rel_dir / entry.name
+            previous_item = previous_snapshot / rel_path if previous_snapshot is not None else None
 
-        try:
-            item_stat = entry.stat(follow_symlinks=False)
-        except Exception as exc:
-            stats.skipped += 1
-            record_problem(stats.errors, "读取源路径状态失败", source_item, destination_item, exc=exc)
-            continue
+            try:
+                item_stat = entry.stat(follow_symlinks=False)
+            except Exception as exc:
+                stats.skipped += 1
+                record_problem(stats.errors, "读取源路径状态失败", source_item, destination_item, exc=exc)
+                continue
 
-        cloud_reason = cloud_skip_reason(item_stat, inside_cloud_tree)
-        if stat.S_ISREG(item_stat.st_mode) and cloud_reason is not None:
-            stats.skipped += 1
-            stats.cloud_skipped += 1
-            record_cloud_skip(stats.warnings, source_item, destination_item, item_stat, cloud_reason)
-            continue
+            cloud_reason = cloud_skip_reason(item_stat, inside_cloud_tree)
+            if stat.S_ISREG(item_stat.st_mode) and cloud_reason is not None:
+                stats.skipped += 1
+                stats.cloud_skipped += 1
+                record_cloud_skip(stats.warnings, source_item, destination_item, item_stat, cloud_reason)
+                continue
 
-        if is_reparse_point(item_stat) and not is_allowed_cloud_reparse_point(item_stat):
+            if is_reparse_point(item_stat) and not is_allowed_cloud_reparse_point(item_stat):
+                stats.skipped += 1
+                record_problem(
+                    stats.warnings,
+                    "跳过重解析点或符号链接，避免递归、链接污染或权限异常",
+                    source_item,
+                    destination_item,
+                )
+                continue
+
+            if stat.S_ISDIR(item_stat.st_mode):
+                item_inside_cloud_tree = inside_cloud_tree or is_cloud_directory(item_stat)
+                try:
+                    mkdir_path(destination_item)
+                    stats.dirs += 1
+                    if is_cloud_directory(item_stat):
+                        stats.cloud_dirs += 1
+                except Exception as exc:
+                    stats.skipped += 1
+                    record_problem(stats.errors, "创建快照文件夹失败", source_item, destination_item, exc=exc)
+                    continue
+
+                build_snapshot_tree(
+                    source_item,
+                    destination_item,
+                    previous_snapshot,
+                    previous_snapshot_id,
+                    rel_path,
+                    stats,
+                    item_inside_cloud_tree,
+                )
+                if item_inside_cloud_tree:
+                    try:
+                        os.utime(
+                            fs_path(destination_item),
+                            ns=(item_stat.st_atime_ns, item_stat.st_mtime_ns),
+                            follow_symlinks=False,
+                        )
+                    except Exception as exc:
+                        record_problem(stats.warnings, "复制云文件夹时间戳失败", source_item, destination_item, exc=exc)
+                else:
+                    try:
+                        shutil.copystat(
+                            fs_path(source_item),
+                            fs_path(destination_item),
+                            follow_symlinks=False,
+                        )
+                    except Exception as exc:
+                        record_problem(stats.warnings, "复制文件夹属性失败", source_item, destination_item, exc=exc)
+                continue
+
+            if stat.S_ISREG(item_stat.st_mode):
+                copy_file_for_snapshot(
+                    source_item,
+                    destination_item,
+                    rel_path,
+                    item_stat,
+                    previous_item,
+                    previous_snapshot_id,
+                    stats,
+                )
+                continue
+
             stats.skipped += 1
             record_problem(
                 stats.warnings,
-                "跳过重解析点或符号链接，避免递归、链接污染或权限异常",
+                "跳过非常规文件类型",
                 source_item,
                 destination_item,
+                reason=f"st_mode={item_stat.st_mode}",
             )
-            continue
-
-        if stat.S_ISDIR(item_stat.st_mode):
-            item_inside_cloud_tree = inside_cloud_tree or is_cloud_directory(item_stat)
-            try:
-                mkdir_path(destination_item)
-                stats.dirs += 1
-                if is_cloud_directory(item_stat):
-                    stats.cloud_dirs += 1
-            except Exception as exc:
-                stats.skipped += 1
-                record_problem(stats.errors, "创建快照文件夹失败", source_item, destination_item, exc=exc)
-                continue
-
-            build_snapshot_tree(
-                source_item,
-                destination_item,
-                previous_snapshot,
-                previous_snapshot_id,
-                rel_path,
-                stats,
-                item_inside_cloud_tree,
-            )
-            if item_inside_cloud_tree:
-                try:
-                    os.utime(
-                        fs_path(destination_item),
-                        ns=(item_stat.st_atime_ns, item_stat.st_mtime_ns),
-                        follow_symlinks=False,
-                    )
-                except Exception as exc:
-                    record_problem(stats.warnings, "复制云文件夹时间戳失败", source_item, destination_item, exc=exc)
-            else:
-                try:
-                    shutil.copystat(
-                        fs_path(source_item),
-                        fs_path(destination_item),
-                        follow_symlinks=False,
-                    )
-                except Exception as exc:
-                    record_problem(stats.warnings, "复制文件夹属性失败", source_item, destination_item, exc=exc)
-            continue
-
-        if stat.S_ISREG(item_stat.st_mode):
-            copy_file_for_snapshot(
-                source_item,
-                destination_item,
-                rel_path,
-                item_stat,
-                previous_item,
-                previous_snapshot_id,
-                stats,
-            )
-            continue
-
-        stats.skipped += 1
-        record_problem(
-            stats.warnings,
-            "跳过非常规文件类型",
-            source_item,
-            destination_item,
-            reason=f"st_mode={item_stat.st_mode}",
-        )
 
 
 def parse_snapshot_id(snapshot_id: str) -> datetime | None:
@@ -765,6 +984,32 @@ def remove_tree_safely(path: Path, expected_parent: Path) -> None:
     shutil.rmtree(fs_path(resolved), onerror=clear_readonly_and_retry)
 
 
+def cleanup_temp_build_artifacts(task: TaskPaths) -> list[str]:
+    errors: list[str] = []
+    for parent in (task.snapshots, task.manifests):
+        if not path_exists(parent):
+            continue
+        try:
+            with os.scandir(fs_path(parent)) as entries:
+                entry_list = list(entries)
+        except Exception as exc:
+            errors.append(f"读取临时构建目录失败：{parent}\n{exception_text(exc)}")
+            continue
+
+        for entry in entry_list:
+            if not entry.name.startswith(TEMP_BUILD_PREFIX):
+                continue
+            item_path = parent / entry.name
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    remove_tree_safely(item_path, parent)
+                else:
+                    unlink_path(item_path, missing_ok=True)
+            except Exception as exc:
+                errors.append(f"清理未完成临时构建项失败：{item_path}\n{exception_text(exc)}")
+    return errors
+
+
 def create_manifest(
     task: TaskPaths,
     snapshot_id: str,
@@ -786,6 +1031,7 @@ def create_manifest(
             "keep_hourly_hours": KEEP_HOURLY_HOURS,
             "keep_daily_days": KEEP_DAILY_DAYS,
             "keep_monthly_months": KEEP_MONTHLY_MONTHS,
+            "keep_log_days": KEEP_LOG_DAYS,
         },
         "stats": {
             "dirs": stats.dirs,
@@ -805,13 +1051,21 @@ def create_manifest(
     }
 
 
+def compact_json(data: object) -> str:
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+
+
+def pretty_json(data: object) -> str:
+    return json.dumps(data, ensure_ascii=False, indent=2)
+
+
 def create_snapshot(pair_number: int, task: TaskPaths) -> tuple[str | None, Path | None, str | None]:
     snapshots_before = list_snapshots(task)
     previous = snapshots_before[-1] if snapshots_before else None
     snapshot_id = timestamp()
-    temp_snapshot = task.snapshots / f".b_{snapshot_id}"
+    temp_snapshot = task.snapshots / f"{TEMP_BUILD_PREFIX}{snapshot_id}"
     final_snapshot = task.snapshots / snapshot_id
-    temp_manifest = task.manifests / f".b_{snapshot_id}.json"
+    temp_manifest = task.manifests / f"{TEMP_BUILD_PREFIX}{snapshot_id}.json"
     final_manifest = task.manifests / f"{snapshot_id}.json"
     report_path = latest_report_path(pair_number, task)
     stats = SnapshotStats()
@@ -834,11 +1088,7 @@ def create_snapshot(pair_number: int, task: TaskPaths) -> tuple[str | None, Path
             status,
             stats,
         )
-        write_text_path(
-            temp_manifest,
-            json.dumps(manifest, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        write_text_path(temp_manifest, compact_json(manifest), encoding="utf-8")
         make_tree_readonly(temp_snapshot)
         rename_path(temp_snapshot, final_snapshot)
         rename_path(temp_manifest, final_manifest)
@@ -866,10 +1116,14 @@ def create_snapshot(pair_number: int, task: TaskPaths) -> tuple[str | None, Path
     log_sections: list[tuple[str, list[str] | str]] = [
         (
             "快照统计",
-            json.dumps(
-                create_manifest(task, snapshot_id, previous.snapshot_id if previous else None, "partial" if stats.errors else "complete", stats)["stats"],
-                ensure_ascii=False,
-                indent=2,
+            pretty_json(
+                create_manifest(
+                    task,
+                    snapshot_id,
+                    previous.snapshot_id if previous else None,
+                    "partial" if stats.errors else "complete",
+                    stats,
+                )["stats"]
             ),
         )
     ]
@@ -986,28 +1240,28 @@ def find_cloud_directories(source_root: Path) -> tuple[list[Path], list[str]]:
 
     def scan(current: Path) -> None:
         try:
-            with os.scandir(fs_path(current)) as entries:
-                entry_list = list(entries)
+            entries_context = os.scandir(fs_path(current))
         except Exception as exc:
             errors.append(f"查找 OneDrive/云文件夹失败：{current}\n{exception_text(exc)}")
             return
 
-        for entry in entry_list:
-            source_item = current / entry.name
-            try:
-                item_stat = entry.stat(follow_symlinks=False)
-            except Exception as exc:
-                errors.append(f"读取源路径状态失败：{source_item}\n{exception_text(exc)}")
-                continue
+        with entries_context as entries:
+            for entry in entries:
+                source_item = current / entry.name
+                try:
+                    item_stat = entry.stat(follow_symlinks=False)
+                except Exception as exc:
+                    errors.append(f"读取源路径状态失败：{source_item}\n{exception_text(exc)}")
+                    continue
 
-            if not stat.S_ISDIR(item_stat.st_mode):
-                continue
-            if is_cloud_directory(item_stat):
-                cloud_dirs.append(source_item)
-                continue
-            if is_reparse_point(item_stat):
-                continue
-            scan(source_item)
+                if not stat.S_ISDIR(item_stat.st_mode):
+                    continue
+                if is_cloud_directory(item_stat):
+                    cloud_dirs.append(source_item)
+                    continue
+                if is_reparse_point(item_stat):
+                    continue
+                scan(source_item)
 
     scan(source_root)
     return cloud_dirs, errors
@@ -1028,97 +1282,101 @@ def mirror_cloud_tree(
         return
 
     try:
-        with os.scandir(fs_path(source_dir)) as entries:
-            entry_list = list(entries)
+        entries_context = os.scandir(fs_path(source_dir))
     except Exception as exc:
         stats.errors.append(f"读取 OneDrive/云源文件夹失败：{source_dir}\n{exception_text(exc)}")
         return
 
     keep_names: set[str] = set()
-    for entry in entry_list:
-        source_item = source_dir / entry.name
-        destination_item = destination_dir / entry.name
+    with entries_context as entries:
+        for entry in entries:
+            source_item = source_dir / entry.name
+            destination_item = destination_dir / entry.name
 
-        try:
-            item_stat = entry.stat(follow_symlinks=False)
-        except Exception as exc:
-            stats.errors.append(f"读取 OneDrive/云源路径状态失败：{source_item}\n{exception_text(exc)}")
-            continue
+            try:
+                item_stat = entry.stat(follow_symlinks=False)
+            except Exception as exc:
+                stats.errors.append(f"读取 OneDrive/云源路径状态失败：{source_item}\n{exception_text(exc)}")
+                continue
 
-        cloud_reason = cloud_skip_reason(item_stat, inside_cloud_tree)
-        if stat.S_ISREG(item_stat.st_mode) and cloud_reason is not None:
-            stats.skipped += 1
-            record_cloud_skip(stats.warnings, source_item, destination_item, item_stat, cloud_reason)
-            continue
+            cloud_reason = cloud_skip_reason(item_stat, inside_cloud_tree)
+            if stat.S_ISREG(item_stat.st_mode) and cloud_reason is not None:
+                stats.skipped += 1
+                record_cloud_skip(stats.warnings, source_item, destination_item, item_stat, cloud_reason)
+                continue
 
-        if is_reparse_point(item_stat) and not is_allowed_cloud_reparse_point(item_stat):
+            if is_reparse_point(item_stat) and not is_allowed_cloud_reparse_point(item_stat):
+                stats.skipped += 1
+                record_problem(
+                    stats.warnings,
+                    "跳过 OneDrive/云镜像中的非云重解析点",
+                    source_item,
+                    destination_item,
+                    reason=f"attributes=0x{file_attributes(item_stat):X}; reparse_tag=0x{reparse_tag(item_stat):X}",
+                )
+                continue
+
+            if stat.S_ISDIR(item_stat.st_mode):
+                keep_names.add(entry.name)
+                try:
+                    existing_stat = stat_path(destination_item, follow_symlinks=False)
+                    if not stat.S_ISDIR(existing_stat.st_mode):
+                        remove_path_for_mirror(destination_item, destination_root)
+                except FileNotFoundError:
+                    pass
+                except Exception as exc:
+                    stats.errors.append(f"准备 OneDrive/云镜像文件夹失败：{destination_item}\n{exception_text(exc)}")
+                    continue
+
+                mirror_cloud_tree(
+                    source_item,
+                    destination_item,
+                    destination_root,
+                    stats,
+                    True,
+                )
+                try:
+                    os.utime(
+                        fs_path(destination_item),
+                        ns=(item_stat.st_atime_ns, item_stat.st_mtime_ns),
+                        follow_symlinks=False,
+                    )
+                except Exception as exc:
+                    record_problem(stats.warnings, "更新 OneDrive/云镜像文件夹时间戳失败", source_item, destination_item, exc=exc)
+                continue
+
+            if stat.S_ISREG(item_stat.st_mode):
+                keep_names.add(entry.name)
+                try:
+                    current_stat = stat_path(source_item, follow_symlinks=False)
+                    current_reason = cloud_skip_reason(current_stat, inside_cloud_tree)
+                    if current_reason is not None:
+                        stats.skipped += 1
+                        record_cloud_skip(stats.warnings, source_item, destination_item, current_stat, current_reason)
+                        continue
+                    if destination_matches_local_source(current_stat, destination_item):
+                        stats.unchanged += 1
+                        continue
+                    if path_exists(destination_item):
+                        remove_path_for_mirror(destination_item, destination_root)
+                    shutil.copy2(fs_path(source_item), fs_path(destination_item), follow_symlinks=False)
+                    stats.copied += 1
+                except Exception as exc:
+                    if isinstance(exc, PermissionError) and is_office_lock_file(source_item):
+                        stats.skipped += 1
+                        record_transient_file_skip(stats.warnings, source_item, destination_item, exc)
+                        continue
+                    stats.errors.append(f"复制 OneDrive/云本地文件失败：{source_item} -> {destination_item}\n{exception_text(exc)}")
+                continue
+
             stats.skipped += 1
             record_problem(
                 stats.warnings,
-                "跳过 OneDrive/云镜像中的非云重解析点",
+                "跳过 OneDrive/云镜像中的非常规文件类型",
                 source_item,
                 destination_item,
-                reason=f"attributes=0x{file_attributes(item_stat):X}; reparse_tag=0x{reparse_tag(item_stat):X}",
+                reason=f"st_mode={item_stat.st_mode}",
             )
-            continue
-
-        if stat.S_ISDIR(item_stat.st_mode):
-            keep_names.add(entry.name)
-            try:
-                existing_stat = stat_path(destination_item, follow_symlinks=False)
-                if not stat.S_ISDIR(existing_stat.st_mode):
-                    remove_path_for_mirror(destination_item, destination_root)
-            except FileNotFoundError:
-                pass
-            except Exception as exc:
-                stats.errors.append(f"准备 OneDrive/云镜像文件夹失败：{destination_item}\n{exception_text(exc)}")
-                continue
-
-            mirror_cloud_tree(
-                source_item,
-                destination_item,
-                destination_root,
-                stats,
-                True,
-            )
-            try:
-                os.utime(
-                    fs_path(destination_item),
-                    ns=(item_stat.st_atime_ns, item_stat.st_mtime_ns),
-                    follow_symlinks=False,
-                )
-            except Exception as exc:
-                record_problem(stats.warnings, "更新 OneDrive/云镜像文件夹时间戳失败", source_item, destination_item, exc=exc)
-            continue
-
-        if stat.S_ISREG(item_stat.st_mode):
-            keep_names.add(entry.name)
-            try:
-                current_stat = stat_path(source_item, follow_symlinks=False)
-                current_reason = cloud_skip_reason(current_stat, inside_cloud_tree)
-                if current_reason is not None:
-                    stats.skipped += 1
-                    record_cloud_skip(stats.warnings, source_item, destination_item, current_stat, current_reason)
-                    continue
-                if destination_matches_local_source(current_stat, destination_item):
-                    stats.unchanged += 1
-                    continue
-                if path_exists(destination_item):
-                    remove_path_for_mirror(destination_item, destination_root)
-                shutil.copy2(fs_path(source_item), fs_path(destination_item), follow_symlinks=False)
-                stats.copied += 1
-            except Exception as exc:
-                stats.errors.append(f"复制 OneDrive/云本地文件失败：{source_item} -> {destination_item}\n{exception_text(exc)}")
-            continue
-
-        stats.skipped += 1
-        record_problem(
-            stats.warnings,
-            "跳过 OneDrive/云镜像中的非常规文件类型",
-            source_item,
-            destination_item,
-            reason=f"st_mode={item_stat.st_mode}",
-        )
 
     prune_cloud_destination(destination_dir, destination_root, keep_names, stats)
 
@@ -1351,9 +1609,110 @@ def prune_snapshots(task: TaskPaths) -> list[str]:
             continue
         try:
             remove_tree_safely(info.path, task.snapshots)
-            unlink_path(task.manifests / f"{info.snapshot_id}.json", missing_ok=True)
         except Exception as exc:
             errors.append(f"删除过期快照失败：{info.path}\n{exception_text(exc)}")
+            continue
+
+        for related_path in (
+            task.manifests / f"{info.snapshot_id}.json",
+            task.logs / f"snapshot_{info.snapshot_id}.txt",
+        ):
+            try:
+                unlink_path(related_path, missing_ok=True)
+            except Exception as exc:
+                errors.append(f"删除过期快照关联文件失败：{related_path}\n{exception_text(exc)}")
+    return errors
+
+
+def prunable_run_log_created_at(log_name: str) -> datetime | None:
+    if log_name.startswith("cloud_mirror_") and log_name.endswith(".txt"):
+        run_part = log_name[len("cloud_mirror_") : -len(".txt")]
+    elif log_name.startswith("robocopy_") and log_name.endswith(".log"):
+        run_part = log_name[len("robocopy_") : -len(".log")]
+    else:
+        return None
+
+    run_id, separator, _ = run_part.partition("_pair")
+    if not separator:
+        return None
+    return parse_snapshot_id(run_id)
+
+
+def snapshot_log_id(log_name: str) -> str | None:
+    if not log_name.startswith("snapshot_") or not log_name.endswith(".txt"):
+        return None
+
+    snapshot_id = log_name[len("snapshot_") : -len(".txt")]
+    if parse_snapshot_id(snapshot_id) is None:
+        return None
+    return snapshot_id
+
+
+def list_snapshot_ids_for_log_prune(task: TaskPaths) -> tuple[set[str] | None, str | None]:
+    if not path_exists(task.snapshots):
+        return set(), None
+
+    try:
+        with os.scandir(fs_path(task.snapshots)) as entries:
+            entry_list = list(entries)
+    except OSError as exc:
+        return None, f"读取快照文件夹失败：{task.snapshots}\n{exception_text(exc)}"
+
+    snapshot_ids: set[str] = set()
+    for entry in entry_list:
+        if entry.name.startswith("."):
+            continue
+        try:
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+        except OSError:
+            continue
+        if parse_snapshot_id(entry.name) is not None:
+            snapshot_ids.add(entry.name)
+    return snapshot_ids, None
+
+
+def prune_old_logs(task: TaskPaths, now: datetime) -> list[str]:
+    errors: list[str] = []
+    if not path_exists(task.logs):
+        return errors
+
+    snapshot_ids, snapshot_id_error = list_snapshot_ids_for_log_prune(task)
+    if snapshot_id_error is not None:
+        errors.append(snapshot_id_error)
+
+    try:
+        with os.scandir(fs_path(task.logs)) as entries:
+            entry_list = list(entries)
+    except OSError as exc:
+        return [f"读取日志文件夹失败：{task.logs}\n{exception_text(exc)}"]
+
+    cutoff = now - timedelta(days=KEEP_LOG_DAYS)
+    for entry in entry_list:
+        try:
+            if not entry.is_file(follow_symlinks=False):
+                continue
+        except OSError:
+            continue
+
+        log_path = task.logs / entry.name
+        logged_snapshot_id = snapshot_log_id(entry.name)
+        if logged_snapshot_id is not None:
+            if snapshot_ids is not None and logged_snapshot_id not in snapshot_ids:
+                try:
+                    unlink_path(log_path, missing_ok=True)
+                except Exception as exc:
+                    errors.append(f"删除孤儿快照日志失败：{log_path}\n{exception_text(exc)}")
+            continue
+
+        created_at = prunable_run_log_created_at(entry.name)
+        if created_at is None or created_at >= cutoff:
+            continue
+
+        try:
+            unlink_path(log_path, missing_ok=True)
+        except Exception as exc:
+            errors.append(f"删除过期日志失败：{log_path}\n{exception_text(exc)}")
     return errors
 
 
@@ -1422,7 +1781,7 @@ def update_snapshot_links(task: TaskPaths) -> list[str]:
     try:
         write_text_path(
             task.links / "link_targets.json",
-            json.dumps(index, ensure_ascii=False, indent=2),
+            compact_json(index),
             encoding="utf-8",
         )
     except Exception as exc:
@@ -1469,6 +1828,7 @@ def run_task(pair_number: int, task: TaskPaths) -> tuple[list[Path], list[str]]:
 
     try:
         with TaskLock(task.lock):
+            maintenance_errors = cleanup_temp_build_artifacts(task)
             _, snapshot_report, snapshot_report_error = create_snapshot(pair_number, task)
             if snapshot_report is not None:
                 reports.append(snapshot_report)
@@ -1481,7 +1841,8 @@ def run_task(pair_number: int, task: TaskPaths) -> tuple[list[Path], list[str]]:
             if mirror_report_error is not None:
                 report_errors.append(mirror_report_error)
 
-            maintenance_errors = prune_snapshots(task)
+            maintenance_errors.extend(prune_snapshots(task))
+            maintenance_errors.extend(prune_old_logs(task, datetime.now()))
             maintenance_errors.extend(update_snapshot_links(task))
             if maintenance_errors:
                 try:
